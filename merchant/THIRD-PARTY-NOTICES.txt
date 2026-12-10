@@ -22,15 +22,9 @@ Microsoft Edge WebView2 Runtime bootstrapper
   Downloaded by the installer only if WebView2 is not already present on the PC.
   https://developer.microsoft.com/microsoft-edge/webview2/
 
-Inter (embedded font)
-  License:   SIL Open Font License 1.1
-  Copyright: The Inter Project Authors (https://github.com/rsms/inter)
-  https://openfontlicense.org
-
-Space Grotesk (embedded font)
-  License:   SIL Open Font License 1.1
-  Copyright: The Space Grotesk Project Authors (https://github.com/floriankarsten/space-grotesk)
-  https://openfontlicense.org
+Fonts
+  The application bundles no fonts. It uses the Windows system fonts (Segoe UI Variable,
+  Cascadia Mono / Consolas) installed with Windows.
 
 Rust crates
   The application is built from open source Rust crates (Dioxus, Tokio,

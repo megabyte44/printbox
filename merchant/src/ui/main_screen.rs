@@ -1,8 +1,9 @@
-//! The one-screen shop dashboard: top bar, failed orders, "To print" / "Printing now" columns and
-//! the "Recent" list. Orders are only ever moved along by the owner (or by auto print, which uses
+//! The one-screen shop dashboard: command bar, one grouped queue (Needs attention, Printing, To
+//! print, Done today), a side pane (order details or Today) and a status bar. Orders are only ever moved along by the owner (or by auto print, which uses
 //! the same journal + server claim as the Print button).
 
 use super::forms::{api_for, Spinner};
+use super::icons::{self, Ico};
 use super::toast::{RetryReq, Toasts};
 use super::{open_link, Screen, Session};
 use crate::activation;
@@ -26,12 +27,6 @@ use dioxus::prelude::*;
 use futures_util::{FutureExt, StreamExt};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
-
-const WARN_ICON: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2 20h20z"/><path d="M12 10v5M12 18h.01"/></svg>"##;
-const PRINTER_ICON: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9V3h12v6"/><rect x="3" y="9" width="18" height="8" rx="2"/><rect x="7" y="14" width="10" height="7" rx="1"/></svg>"##;
-const CHEVRON_ICON: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"##;
-const POSTER_ICON: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v.01M14 20h.01M20 20h.01M17 20v-.01"/></svg>"##;
-const GEAR_ICON: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>"##;
 
 const GENERIC_MISMATCH: &str = "Page count differs from the order \u{2014} check before printing";
 
@@ -713,6 +708,65 @@ fn dom_safe(id: &str) -> String {
         .collect()
 }
 
+/// Everything the lists on the screen are built from. Pure reads of `ctx`; used by both
+/// `MainScreen` (effects) and `MainView` (rendering) so they always agree.
+struct Derived {
+    counts: logic::Counts,
+    failed_list: Vec<Failed>,
+    to_print: Vec<Job>,
+    printing: Vec<Job>,
+    recent: Vec<Job>,
+    selected: Option<String>,
+    auto_on: bool,
+    runner: bool,
+    batch: Vec<String>,
+}
+
+fn derive(ctx: &Ctx) -> Derived {
+    let jobs_now = ctx.jobs.read().clone();
+    let counts = logic::counts(&jobs_now);
+    // The three lists. A failed order is shown only in the failed section until dismissed.
+    let failed_list = ctx.failed.read().clone();
+    let failed_set = logic::failed_ids(&failed_list);
+    let to_print = logic::to_print(&jobs_now, &failed_set);
+    let printing = logic::printing_now(&jobs_now, &failed_set);
+    let recent = logic::recent(&jobs_now, &ctx.recent.read());
+    let ids = logic::selectable_ids(&failed_list, &to_print, &printing, &recent);
+    let selected = logic::reconcile_selection(&ids, ctx.selected.read().as_deref());
+
+    // Print all / auto print eligibility (needs the journal: an order this device already
+    // printed is never offered for bulk printing).
+    let auto_on = ctx.config.read().auto_print;
+    let runner = *ctx.runner.read();
+    let batch: Vec<String> = {
+        let held = ctx.held.read().clone();
+        let busy = ctx.busy.read().clone();
+        let journal = journal::snapshot();
+        let st = logic::BatchState {
+            failed: &failed_set,
+            held: &held,
+            busy: &busy,
+            journal: &journal,
+        };
+        logic::batch_candidates(&to_print, &st)
+            .into_iter()
+            .map(|j| j.job_id)
+            .collect()
+    };
+
+    Derived {
+        counts,
+        failed_list,
+        to_print,
+        printing,
+        recent,
+        selected,
+        auto_on,
+        runner,
+        batch,
+    }
+}
+
 #[component]
 pub fn MainScreen(config: Signal<Config>, screen: Signal<Screen>) -> Element {
     let toasts = use_context::<Toasts>();
@@ -859,8 +913,8 @@ pub fn MainScreen(config: Signal<Config>, screen: Signal<Screen>) -> Element {
     });
 
     // Window title badge "(2) Printbox".
-    let jobs_now = ctx.jobs.read().clone();
-    let counts = logic::counts(&jobs_now);
+    let d = derive(&ctx);
+    let counts = d.counts;
     let w = window.clone();
     use_effect(use_reactive!(|counts| {
         w.set_title(&logic::window_title(counts.waiting));
@@ -904,6 +958,60 @@ pub fn MainScreen(config: Signal<Config>, screen: Signal<Screen>) -> Element {
         let _ = document::eval("if (window.__pbkey) { document.removeEventListener('keydown', window.__pbkey, true); document.removeEventListener('keyup', window.__pbkeyup, true); window.__pbkey = null; }");
     });
 
+    // Auto print: whenever the queue, the toggle or the failed list changes, take the next
+    // eligible order. One run at a time; it pauses while a failed order needs the owner.
+    {
+        let has_batch = !d.batch.is_empty();
+        let paused = !d.failed_list.is_empty();
+        let connected_now = *ctx.connected.read();
+        let loaded = *ctx.loaded.read();
+        let auto_on = d.auto_on;
+        let runner = d.runner;
+        use_effect(use_reactive!(|auto_on,
+                                  has_batch,
+                                  paused,
+                                  runner,
+                                  connected_now,
+                                  loaded| {
+            if auto_on && has_batch && !paused && !runner && connected_now && loaded {
+                start_runner(ctx, None);
+            }
+        }));
+    }
+
+    // Keep the selected row in view.
+    let sel_for_scroll = d.selected.clone();
+    use_effect(use_reactive!(|sel_for_scroll| {
+        if let Some(id) = sel_for_scroll {
+            let js = format!(
+                "document.getElementById('job-{}')?.scrollIntoView({{block:'nearest'}})",
+                dom_safe(&id)
+            );
+            let _ = document::eval(&js);
+        }
+    }));
+
+    // Make sure an opened "..." menu is fully visible, even on the last row.
+    use_effect(move || {
+        if let Some(id) = ctx.menu.read().clone() {
+            let js = format!(
+                "setTimeout(() => document.getElementById('menu-{}')?.scrollIntoView({{block:'nearest'}}), 30)",
+                dom_safe(&id)
+            );
+            let _ = document::eval(&js);
+        }
+    });
+
+    rsx! {
+        MainView { ctx, screen, on_retry: move |_| poll.send(()) }
+    }
+}
+
+/// Pure rendering of the queue screen from `ctx` (no I/O effects; handlers only run on click).
+/// Layout: command bar, queue pane (InfoBars + grouped list), side pane, status bar.
+#[component]
+fn MainView(ctx: Ctx, screen: Signal<Screen>, on_retry: EventHandler<()>) -> Element {
+    let mut ctx = ctx;
     let status = ctx.shop_status.read().clone();
     let banner = logic::storage_banner(&ctx.storage.read());
     let (status_label, status_tone) = logic::status_button(&status, banner.is_some());
@@ -933,7 +1041,7 @@ pub fn MainScreen(config: Signal<Config>, screen: Signal<Screen>) -> Element {
         });
     };
 
-    let open_poster = move |_| {
+    let open_poster = move || {
         let (server, poster) = {
             let cfg = ctx.config.peek();
             let url = ctx
@@ -962,80 +1070,18 @@ pub fn MainScreen(config: Signal<Config>, screen: Signal<Screen>) -> Element {
         });
     };
 
-    // The three lists. A failed order is shown only in the failed section until dismissed.
-    let failed_list = ctx.failed.read().clone();
-    let failed_set = logic::failed_ids(&failed_list);
-    let to_print = logic::to_print(&jobs_now, &failed_set);
-    let printing = logic::printing_now(&jobs_now, &failed_set);
-    let recent = logic::recent(&jobs_now, &ctx.recent.read());
-    let ids = logic::selectable_ids(&failed_list, &to_print, &printing, &recent);
-    let selected = logic::reconcile_selection(&ids, ctx.selected.read().as_deref());
+    let Derived {
+        counts,
+        failed_list,
+        to_print,
+        printing,
+        recent,
+        selected,
+        auto_on,
+        runner,
+        batch,
+    } = derive(&ctx);
 
-    // Print all / auto print eligibility (needs the journal: an order this device already
-    // printed is never offered for bulk printing).
-    let auto_on = config.read().auto_print;
-    let runner = *ctx.runner.read();
-    let batch: Vec<String> = {
-        let held = ctx.held.read().clone();
-        let busy = ctx.busy.read().clone();
-        let journal = journal::snapshot();
-        let st = logic::BatchState {
-            failed: &failed_set,
-            held: &held,
-            busy: &busy,
-            journal: &journal,
-        };
-        logic::batch_candidates(&to_print, &st)
-            .into_iter()
-            .map(|j| j.job_id)
-            .collect()
-    };
-
-    // Auto print: whenever the queue, the toggle or the failed list changes, take the next
-    // eligible order. One run at a time; it pauses while a failed order needs the owner.
-    {
-        let has_batch = !batch.is_empty();
-        let paused = !failed_list.is_empty();
-        let connected_now = *ctx.connected.read();
-        let loaded = *ctx.loaded.read();
-        use_effect(use_reactive!(|auto_on,
-                                  has_batch,
-                                  paused,
-                                  runner,
-                                  connected_now,
-                                  loaded| {
-            if auto_on && has_batch && !paused && !runner && connected_now && loaded {
-                start_runner(ctx, None);
-            }
-        }));
-    }
-
-    // Keep the selected row in view.
-    let sel_for_scroll = selected.clone();
-    use_effect(use_reactive!(|sel_for_scroll| {
-        if let Some(id) = sel_for_scroll {
-            let js = format!(
-                "document.getElementById('job-{}')?.scrollIntoView({{block:'nearest'}})",
-                dom_safe(&id)
-            );
-            let _ = document::eval(&js);
-        }
-    }));
-
-    // Make sure an opened "..." menu is fully visible, even on the last row.
-    use_effect(move || {
-        if let Some(id) = ctx.menu.read().clone() {
-            let js = format!(
-                "setTimeout(() => document.getElementById('menu-{}')?.scrollIntoView({{block:'nearest'}}), 30)",
-                dom_safe(&id)
-            );
-            let _ = document::eval(&js);
-        }
-    });
-
-    let summary = *ctx.summary.read();
-    let today_shown = *ctx.show_today.read();
-    let today_text = logic::today_label(summary.as_ref(), today_shown);
     let connected = *ctx.connected.read();
     let live = *ctx.live.read();
     let pill = logic::conn_pill(*ctx.polled.read(), connected, live);
@@ -1053,243 +1099,312 @@ pub fn MainScreen(config: Signal<Config>, screen: Signal<Screen>) -> Element {
     let reprint_job = ctx.reprint.read().clone();
     let any_menu = ctx.menu.read().is_some() || *ctx.status_menu.read();
     let status_menu = *ctx.status_menu.read();
-    let print_all_label = format!("Print all {}", batch.len());
+    let printer_name = ctx.config.read().printer_name.trim().to_string();
+    let batch_n = batch.len();
     let batch_for_click = batch.clone();
+    let list_empty =
+        failed_list.is_empty() && to_print.is_empty() && printing.is_empty() && recent.is_empty();
+
+    // The order shown in the side pane: the selected row, wherever it lives.
+    let pane_job: Option<(Job, PaneKind, Option<String>)> = selected.as_deref().and_then(|id| {
+        if let Some(f) = failed_list.iter().find(|f| f.job.job_id == id) {
+            return Some((f.job.clone(), PaneKind::Failed, Some(f.reason.clone())));
+        }
+        if let Some(j) = to_print.iter().find(|j| j.job_id == id) {
+            return Some((j.clone(), PaneKind::ToPrint, None));
+        }
+        if let Some(j) = printing.iter().find(|j| j.job_id == id) {
+            return Some((j.clone(), PaneKind::Printing, None));
+        }
+        recent
+            .iter()
+            .find(|j| j.job_id == id && j.status == "ready")
+            .map(|j| (j.clone(), PaneKind::Ready, None))
+    });
+
+    let (conn_dot, conn_label) = match pill {
+        Pill::Connecting => ("cdot", "Connecting\u{2026}"),
+        Pill::Live => ("cdot ok", "Live"),
+        Pill::Connected => ("cdot ok", "Connected"),
+        Pill::Reconnecting => ("cdot bad", "Reconnecting\u{2026}"),
+    };
 
     rsx! {
         div {
             class: "main",
-            header { class: "topbar",
-                div { class: "shopname",
-                    span { class: "shoplogo", "aria-hidden": "true", dangerous_inner_html: PRINTER_ICON }
+            header { class: "cmdbar",
+                div { class: "brand",
+                    span { class: "mark", "aria-hidden": "true", dangerous_inner_html: icons::PRINTER }
                     h1 { "{shop_name}" }
                 }
-                div { class: "topmid",
-                    if pill == Pill::Connecting {
-                        span { class: "conn ok",
-                            i {}
-                            "Connecting\u{2026}"
-                        }
-                    } else if matches!(pill, Pill::Live | Pill::Connected) {
-                        span { class: "conn ok",
-                            i {}
-                            if pill == Pill::Live { "Live" } else { "Connected" }
-                        }
-                    } else {
-                        button {
-                            class: "conn bad",
-                            title: "{conn_title}",
-                            "aria-label": "Reconnecting. Retry now",
-                            onclick: move |_| {
-                                reset_client();
-                                poll.send(());
-                            },
-                            i {}
-                            "Reconnecting\u{2026}"
-                            span { class: "retry", "Retry now" }
-                        }
+                div { class: "autoprint",
+                    span { id: "auto-label", "Auto print" }
+                    button {
+                        class: if auto_on { "tgl on" } else { "tgl" },
+                        role: "switch",
+                        "aria-checked": "{auto_on}",
+                        "aria-labelledby": "auto-label",
+                        onclick: toggle_auto,
+                        span { class: "knob" }
                     }
                 }
-                div { class: "topright",
+                div { class: "statuswrap",
                     button {
-                        class: "chip-btn",
-                        "aria-label": "Show or hide today's total",
-                        "aria-pressed": "{today_shown}",
-                        onclick: move |_| {
-                            let v = *ctx.show_today.peek();
-                            ctx.show_today.set(!v);
+                        class: "btn",
+                        "aria-haspopup": "true",
+                        "aria-expanded": "{status_menu}",
+                        onclick: move |e| {
+                            e.stop_propagation();
+                            let v = *ctx.status_menu.peek();
+                            ctx.menu.set(None);
+                            ctx.status_menu.set(!v);
                         },
-                        span { "Today" }
-                        strong { class: "today-val", "{today_text}" }
+                        i { class: "sdot {status_tone}" }
+                        span { "{status_label}" }
+                        span { class: "chev", dangerous_inner_html: icons::CHEVRON }
                     }
-                    div { class: "autobox",
-                        span { id: "auto-label", "Auto print" }
-                        button {
-                            class: if auto_on { "tgl on" } else { "tgl" },
-                            role: "switch",
-                            "aria-checked": "{auto_on}",
-                            "aria-labelledby": "auto-label",
-                            onclick: toggle_auto,
-                            span { class: "knob" }
-                        }
-                    }
-                    div { class: "statuswrap",
-                        button {
-                            class: "chip-btn status",
-                            "aria-haspopup": "true",
-                            "aria-expanded": "{status_menu}",
-                            onclick: move |e| {
-                                e.stop_propagation();
-                                let v = *ctx.status_menu.peek();
-                                ctx.menu.set(None);
-                                ctx.status_menu.set(!v);
-                            },
-                            i { class: "sdot {status_tone}" }
-                            span { "{status_label}" }
-                            span { class: "chev", dangerous_inner_html: CHEVRON_ICON }
-                        }
-                        if status_menu {
-                            div { class: "menu statusmenu", role: "menu",
-                                for (value, label) in logic::STATUS_OPTIONS {
-                                    button {
-                                        key: "{value}",
-                                        class: if status == value { "mitem on" } else { "mitem" },
-                                        role: "menuitem",
-                                        onclick: move |_| set_shop_status(value),
-                                        "{label}"
-                                    }
+                    if status_menu {
+                        div { class: "menu statusmenu", role: "menu",
+                            for (value, label) in logic::STATUS_OPTIONS {
+                                button {
+                                    key: "{value}",
+                                    class: if status == value { "mitem on" } else { "mitem" },
+                                    role: "menuitem",
+                                    onclick: move |_| set_shop_status(value),
+                                    "{label}"
                                 }
                             }
                         }
                     }
-                    button { class: "chip-btn", "aria-label": "QR poster", onclick: open_poster,
-                        span { class: "bi", dangerous_inner_html: POSTER_ICON }
-                        "QR poster"
-                    }
-                    button {
-                        class: "chip-btn iconly",
-                        title: "Settings",
-                        "aria-label": "Settings",
-                        onclick: move |_| screen.set(Screen::Settings),
-                        span { class: "bi", dangerous_inner_html: GEAR_ICON }
-                    }
+                }
+                button { class: "btn ghost", onclick: move |_| open_poster(),
+                    Ico { svg: icons::QR }
+                    "QR poster"
+                }
+                button {
+                    class: "btn ghost icon",
+                    title: "Settings",
+                    "aria-label": "Settings",
+                    onclick: move |_| screen.set(Screen::Settings),
+                    Ico { svg: icons::GEAR }
                 }
             }
-            if let Some(b) = banner.clone() {
-                div { class: "storage-banner", role: "alert",
-                    span { class: "bi", dangerous_inner_html: WARN_ICON }
-                    span { class: "msg", "{b.text}" }
-                    if let Some(url) = b.fix_url.clone() {
-                        button {
-                            class: "btn warn-btn",
-                            onclick: move |_| open_link(ctx.toasts, url.clone()),
-                            "Fix now"
-                        }
-                    }
-                }
-            }
-            div { class: "content",
-                if let Some(t) = logic::status_banner(&status) {
-                    div { class: "note-banner", role: "status", "{t}" }
-                }
-                if queue_view == QueueView::Skeleton {
-                    div { class: "cols2",
-                        div { class: "panel", div { class: "row skeleton", span { class: "sk a" } span { class: "sk b" } span { class: "sk c" } } }
-                        div { class: "panel", div { class: "row skeleton", span { class: "sk a" } span { class: "sk b" } span { class: "sk c" } } }
-                    }
-                } else if queue_view == QueueView::Error {
-                    div { class: "empty", role: "alert",
-                        h2 { "Can't reach Printbox right now" }
-                        p { "Your orders will show up as soon as the connection is back." }
-                        button {
-                            class: "btn primary lg",
-                            onclick: move |_| {
-                                reset_client();
-                                poll.send(());
-                            },
-                            "Retry"
-                        }
-                    }
-                } else {
-                    if !failed_list.is_empty() {
-                        section { class: "failed", "aria-label": "Failed orders",
-                            div { class: "failed-head",
-                                span { class: "bi", dangerous_inner_html: WARN_ICON }
-                                "{failed_list.len()} failed \u{2014} needs you"
-                            }
-                            for f in failed_list.iter() {
-                                FailedRow {
-                                    key: "{f.job.job_id}",
-                                    entry: f.clone(),
-                                    ctx,
-                                    selected: selected.as_deref() == Some(f.job.job_id.as_str()),
-                                }
+            div { class: "body",
+                div { class: "qcol",
+                    div { class: "infobars",
+                        if pill == Pill::Reconnecting {
+                            InfoBar {
+                                tone: "caution",
+                                icon: icons::WIFI_OFF,
+                                title: "Can't reach Printbox right now",
+                                msg: "Showing the last orders we got. Trying again automatically.",
+                                action: "Retry now",
+                                action_title: conn_title.clone(),
+                                on_action: move |_| {
+                                    reset_client();
+                                    on_retry.call(());
+                                },
                             }
                         }
-                    }
-                    div { class: "cols2",
-                        section { class: "panel wide", "aria-label": "To print",
-                            div { class: "panel-head",
-                                div { class: "phtitle",
-                                    h2 { "To print" }
-                                    span { class: "pcount", "{to_print.len()}" }
-                                    if auto_on && failed_list.is_empty() {
-                                        span { class: "autonote", "Auto print is on" }
-                                    } else if auto_on {
-                                        span { class: "autonote paused", "Auto print is paused until failed orders are handled" }
+                        if let Some(b) = banner.clone() {
+                            InfoBar {
+                                tone: "critical",
+                                icon: icons::WARN,
+                                title: "Google Drive needs attention",
+                                msg: b.text.clone(),
+                                action: if b.fix_url.is_some() { "Fix now" } else { "" },
+                                on_action: {
+                                    let url = b.fix_url.clone();
+                                    move |_| {
+                                        if let Some(u) = url.clone() {
+                                            open_link(ctx.toasts, u);
+                                        }
                                     }
+                                },
+                            }
+                        }
+                        if let Some((title, msg)) = logic::status_banner(&status) {
+                            InfoBar { tone: "info", icon: icons::INFO, title, msg }
+                        }
+                    }
+                    div { class: "list",
+                        if queue_view == QueueView::Skeleton {
+                            for i in 0..3 {
+                                div { key: "{i}", class: "skrow",
+                                    span { class: "sk t" }
+                                    span { class: "sk s" }
+                                    span { class: "sk" }
+                                    span { class: "sk s" }
                                 }
-                                if !batch.is_empty() && !auto_on {
-                                    div { class: "printall",
-                                        span { class: "except", "except with special ones" }
-                                        button {
-                                            class: "btn primary big",
-                                            disabled: runner,
-                                            onclick: move |_| start_runner(ctx, Some(batch_for_click.clone())),
-                                            if runner { Spinner {} } else { span { class: "bi", dangerous_inner_html: PRINTER_ICON } }
-                                            "{print_all_label}"
+                            }
+                        } else if queue_view == QueueView::Error {
+                            div { class: "empty", role: "alert",
+                                Ico { svg: icons::WIFI_OFF }
+                                h2 { "Can't reach Printbox right now" }
+                                p { "Your orders will show up as soon as the connection is back." }
+                                button {
+                                    class: "btn primary",
+                                    onclick: move |_| {
+                                        reset_client();
+                                        on_retry.call(());
+                                    },
+                                    "Retry"
+                                }
+                            }
+                        } else if list_empty {
+                            div { class: "empty",
+                                Ico { svg: icons::TRAY }
+                                h2 { "No orders waiting" }
+                                p { "Students send files by scanning your QR poster." }
+                                button { class: "btn", onclick: move |_| open_poster(),
+                                    Ico { svg: icons::QR }
+                                    "Open QR poster"
+                                }
+                            }
+                        } else {
+                            if !failed_list.is_empty() {
+                                section { class: "group", "aria-label": "Needs attention",
+                                    div { class: "ghead",
+                                        div { class: "gl",
+                                            span { class: "gtitle crit", "Needs attention" }
+                                            span { class: "gcount", "\u{00B7} {failed_list.len()}" }
+                                        }
+                                    }
+                                    for f in failed_list.iter() {
+                                        FailedRow {
+                                            key: "{f.job.job_id}",
+                                            entry: f.clone(),
+                                            ctx,
+                                            selected: selected.as_deref() == Some(f.job.job_id.as_str()),
                                         }
                                     }
                                 }
                             }
-                            if to_print.is_empty() {
-                                div { class: "panel-empty", "Nothing waiting. New orders show up here." }
-                            }
-                            for job in to_print.iter() {
-                                QueueRow {
-                                    key: "{job.job_id}",
-                                    job: job.clone(),
-                                    ctx,
-                                    selected: selected.as_deref() == Some(job.job_id.as_str()),
+                            if !printing.is_empty() {
+                                section { class: "group", "aria-label": "Printing",
+                                    div { class: "ghead",
+                                        div { class: "gl",
+                                            span { class: "gtitle", "Printing" }
+                                            span { class: "gcount", "\u{00B7} {printing.len()}" }
+                                        }
+                                    }
+                                    for job in printing.iter() {
+                                        PrintingRow {
+                                            key: "{job.job_id}",
+                                            job: job.clone(),
+                                            ctx,
+                                            selected: selected.as_deref() == Some(job.job_id.as_str()),
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        section { class: "panel", "aria-label": "Printing now",
-                            div { class: "panel-head",
-                                div { class: "phtitle",
-                                    h2 { "Printing now" }
-                                    span { class: "pcount", "{printing.len()}" }
+                            section { class: "group", "aria-label": "To print",
+                                div { class: "ghead",
+                                    div { class: "gl",
+                                        span { class: "gtitle", "To print" }
+                                        span { class: "gcount", "\u{00B7} {to_print.len()}" }
+                                    }
+                                    div { class: "gright",
+                                        if auto_on && failed_list.is_empty() {
+                                            span { class: "gnote", "Auto print is on" }
+                                        } else if auto_on {
+                                            span { class: "gnote caution", "Auto print is paused until failed orders are handled" }
+                                        } else if batch_n > 0 {
+                                            span {
+                                                class: "gnote",
+                                                title: "Orders with a note or a page count mismatch are not included",
+                                                "{batch_n} can print now"
+                                            }
+                                            button {
+                                                class: "btn primary gbtn",
+                                                disabled: runner,
+                                                onclick: move |_| start_runner(ctx, Some(batch_for_click.clone())),
+                                                if runner { Spinner {} }
+                                                "Print {batch_n}"
+                                            }
+                                        }
+                                    }
+                                }
+                                if to_print.is_empty() {
+                                    div { class: "rowhint", "Nothing waiting. New orders show up here." }
+                                }
+                                for job in to_print.iter() {
+                                    QueueRow {
+                                        key: "{job.job_id}",
+                                        job: job.clone(),
+                                        ctx,
+                                        selected: selected.as_deref() == Some(job.job_id.as_str()),
+                                    }
                                 }
                             }
-                            if printing.is_empty() {
-                                div { class: "panel-empty", "Printer is idle." }
-                            }
-                            for job in printing.iter() {
-                                PrintingRow {
-                                    key: "{job.job_id}",
-                                    job: job.clone(),
-                                    ctx,
-                                    selected: selected.as_deref() == Some(job.job_id.as_str()),
+                            if !recent.is_empty() {
+                                section { class: "group", "aria-label": "Done today",
+                                    div { class: "ghead",
+                                        div { class: "gl",
+                                            span { class: "gtitle", "Done today" }
+                                            span { class: "gcount", "\u{00B7} {recent.len()}" }
+                                        }
+                                    }
+                                    for job in recent.iter() {
+                                        RecentRow {
+                                            key: "{job.job_id}",
+                                            job: job.clone(),
+                                            ctx,
+                                            selected: selected.as_deref() == Some(job.job_id.as_str()),
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                    section { class: "panel", "aria-label": "Recent orders",
-                        div { class: "panel-head",
-                            div { class: "phtitle",
-                                h2 { "Recent" }
-                                span { class: "plabel", "last 10" }
-                            }
-                        }
-                        if recent.is_empty() {
-                            div { class: "panel-empty", "Finished orders show up here." }
-                        }
-                        for job in recent.iter() {
-                            RecentRow {
-                                key: "{job.job_id}",
-                                job: job.clone(),
-                                ctx,
-                                selected: selected.as_deref() == Some(job.job_id.as_str()),
-                            }
+                }
+                aside { class: "pane", "aria-label": "Details",
+                    if let Some((job, kind, reason)) = pane_job {
+                        DetailPane { job, kind, reason, ctx }
+                        TodayFoot { ctx }
+                    } else {
+                        TodayPane {
+                            ctx,
+                            waiting: counts.waiting,
+                            printing: counts.printing,
+                            ready: counts.ready,
+                            auto_on,
+                            paused: !failed_list.is_empty(),
+                            printer: printer_name.clone(),
+                            on_poster: move |_| open_poster(),
                         }
                     }
-                    div { class: "keys",
-                        kbd { "P" } " print  "
-                        kbd { "R" } " printed \u{2014} ready  "
-                        kbd { "D" } " hand over  "
-                        kbd { "\u{2191}" } kbd { "\u{2193}" } " select  "
-                        kbd { "Space" } " preview"
+                }
+            }
+            footer { class: "statusbar",
+                span { class: "sb-item", title: "{conn_title}",
+                    i { class: "{conn_dot}" }
+                    "{conn_label}"
+                    if pill == Pill::Reconnecting {
+                        button {
+                            class: "linkbtn",
+                            onclick: move |_| {
+                                reset_client();
+                                on_retry.call(());
+                            },
+                            "Retry"
+                        }
                     }
+                }
+                span { class: "sb-item",
+                    Ico { svg: icons::PRINTER }
+                    if printer_name.is_empty() {
+                        "No printer chosen"
+                    } else {
+                        "{printer_name}"
+                    }
+                }
+                div { class: "sb-keys",
+                    span { class: "sb-key", kbd { "P" } "Print" }
+                    span { class: "sb-key", kbd { "R" } "Ready" }
+                    span { class: "sb-key", kbd { "D" } "Hand over" }
+                    span { class: "sb-key", kbd { "Space" } "Preview" }
+                    span { class: "sb-key", kbd { "\u{2191}" } kbd { "\u{2193}" } "Select" }
                 }
             }
             if any_menu {
@@ -1308,6 +1423,78 @@ pub fn MainScreen(config: Signal<Config>, screen: Signal<Screen>) -> Element {
                 ReprintDialog { job, ctx }
             }
         }
+    }
+}
+
+/// Fixture state for the dev-only UI preview harness (`--features preview`): the data the
+/// queue screen would hold after a poll, rendered through the very same `MainView`.
+#[cfg(feature = "preview")]
+#[derive(Clone, PartialEq, Default)]
+pub struct PreviewState {
+    pub jobs: Vec<Job>,
+    pub recent: Vec<Job>,
+    pub failed: Vec<Failed>,
+    pub shop: Option<ShopInfo>,
+    pub shop_status: String,
+    pub storage: Storage,
+    pub server_time: String,
+    pub connected: bool,
+    pub live: bool,
+    pub fails: u32,
+    pub last_error: String,
+    pub summary: Option<Summary>,
+    pub show_today: bool,
+    pub selected: Option<String>,
+    pub menu: Option<String>,
+    pub block: Option<Job>,
+    pub reprint: Option<Job>,
+    pub status_menu: bool,
+}
+
+/// Renders the queue screen from fixture data without any polling, socket, timer or keyboard
+/// effect (those live in `MainScreen`).
+#[cfg(feature = "preview")]
+#[component]
+pub fn MainPreview(state: PreviewState, config: Signal<Config>, screen: Signal<Screen>) -> Element {
+    let toasts = use_context::<Toasts>();
+    let session = use_context::<Session>();
+    let ctx = Ctx {
+        config,
+        toasts,
+        jobs: use_signal(|| state.jobs.clone()),
+        shop: use_signal(|| state.shop.clone()),
+        shop_status: use_signal(|| state.shop_status.clone()),
+        storage: use_signal(|| state.storage.clone()),
+        server_time: use_signal(|| state.server_time.clone()),
+        connected: use_signal(|| state.connected),
+        polled: use_signal(|| true),
+        refreshing: use_signal(|| false),
+        realtime: use_signal(|| None),
+        live: use_signal(|| state.live),
+        fails: use_signal(|| state.fails),
+        last_error: use_signal(|| state.last_error.clone()),
+        revoked: session.revoked,
+        summary: use_signal(|| state.summary),
+        summary_ok: use_signal(|| true),
+        busy: use_signal(HashSet::new),
+        held: use_signal(HashSet::new),
+        seen: use_signal(HashSet::new),
+        fresh: use_signal(HashSet::new),
+        loaded: use_signal(|| true),
+        offline_since: use_signal(|| None),
+        selected: use_signal(|| state.selected.clone()),
+        menu: use_signal(|| state.menu.clone()),
+        block: use_signal(|| state.block.clone()),
+        reprint: use_signal(|| state.reprint.clone()),
+        attention: use_signal(|| 0),
+        recent: use_signal(|| state.recent.clone()),
+        failed: use_signal(|| state.failed.clone()),
+        runner: use_signal(|| false),
+        show_today: use_signal(|| state.show_today),
+        status_menu: use_signal(|| state.status_menu),
+    };
+    rsx! {
+        MainView { ctx, screen, on_retry: move |_| {} }
     }
 }
 
@@ -1412,17 +1599,82 @@ fn ReprintDialog(job: Job, ctx: Ctx) -> Element {
     }
 }
 
+/// Which list an order sits in (decides the primary action in the side pane).
+#[derive(Clone, Copy, PartialEq)]
+enum PaneKind {
+    Failed,
+    ToPrint,
+    Printing,
+    Ready,
+}
+
+/// Fluent InfoBar: icon, bold title, message and an optional action button.
+#[component]
+fn InfoBar(
+    tone: &'static str,
+    icon: &'static str,
+    #[props(into)] title: String,
+    #[props(into)] msg: String,
+    #[props(into, default)] action: String,
+    #[props(into, default)] action_title: String,
+    #[props(default = false)] stack: bool,
+    #[props(default = false)] action_busy: bool,
+    on_action: Option<EventHandler<()>>,
+) -> Element {
+    let class = format!("infobar {tone}{}", if stack { " stack" } else { "" });
+    rsx! {
+        div { class: "{class}", role: if tone == "info" { "status" } else { "alert" },
+            Ico { svg: icon }
+            div { class: "ibtext",
+                span { class: "ibtitle", "{title}" }
+                span { class: "ibmsg", "{msg}" }
+                if stack && !action.is_empty() {
+                    if let Some(h) = on_action {
+                        button {
+                            class: "btn sm ibact",
+                            disabled: action_busy,
+                            onclick: move |_| h.call(()),
+                            "{action}"
+                        }
+                    }
+                }
+            }
+            if !stack && !action.is_empty() {
+                if let Some(h) = on_action {
+                    button {
+                        class: "btn sm ibact",
+                        title: "{action_title}",
+                        onclick: move |_| h.call(()),
+                        "{action}"
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Open the row menu where a right-click happened (same menu as the "more" button).
+fn open_row_menu(ctx: Ctx, id: &str) {
+    let mut ctx = ctx;
+    ctx.selected.set(Some(id.to_string()));
+    ctx.status_menu.set(false);
+    ctx.menu.set(Some(id.to_string()));
+}
+
 /// Shared "..." menu of a row: Preview, Print again (once printed), Block.
 #[component]
-fn RowMenu(job: Job, ctx: Ctx) -> Element {
+fn RowMenu(job: Job, ctx: Ctx, #[props(default = false)] up: bool) -> Element {
     let id = job.job_id.clone();
     let menu_here = ctx.menu.read().as_deref() == Some(id.as_str());
     let j = job.clone();
+    let menu_class = if up { "menu up" } else { "menu" };
     rsx! {
         div { class: "more",
             button {
-                class: "btn icon dots",
+                class: "btn ghost icon dots",
                 "aria-label": "More actions",
+                "aria-haspopup": "true",
+                "aria-expanded": "{menu_here}",
                 onclick: {
                     let id = id.clone();
                     move |e| {
@@ -1434,15 +1686,16 @@ fn RowMenu(job: Job, ctx: Ctx) -> Element {
                         ctx.menu.set(if open { None } else { Some(id.clone()) });
                     }
                 },
-                "\u{22EF}"
+                Ico { svg: icons::MORE }
             }
             if menu_here {
-                div { class: "menu", id: "menu-{dom_safe(&id)}", onclick: move |e| e.stop_propagation(),
+                div { class: "{menu_class}", id: "menu-{dom_safe(&id)}", role: "menu", onclick: move |e| e.stop_propagation(),
                     for a in logic::menu_actions(&job.status) {
                         if a == Action::Block {
                             div { class: "msep" }
                             button {
                                 class: "mitem danger",
+                                role: "menuitem",
                                 onclick: {
                                     let j = j.clone();
                                     move |_| {
@@ -1450,16 +1703,19 @@ fn RowMenu(job: Job, ctx: Ctx) -> Element {
                                         ctx.block.set(Some(j.clone()));
                                     }
                                 },
+                                Ico { svg: action_icon(a) }
                                 "{logic::menu_label(a)}"
                             }
                         } else {
                             button {
                                 key: "{logic::menu_label(a)}",
                                 class: "mitem",
+                                role: "menuitem",
                                 onclick: {
                                     let j = j.clone();
                                     move |_| run_action(ctx, j.clone(), a)
                                 },
+                                Ico { svg: action_icon(a) }
                                 "{logic::menu_label(a)}"
                             }
                         }
@@ -1470,13 +1726,27 @@ fn RowMenu(job: Job, ctx: Ctx) -> Element {
     }
 }
 
+fn action_icon(a: Action) -> &'static str {
+    match a {
+        Action::Preview => icons::EYE,
+        Action::Print => icons::REDO,
+        Action::Block => icons::BAN,
+        Action::Problem => icons::ALERT,
+        Action::Ready | Action::Done => icons::CHECK,
+    }
+}
+
 /// Price (bold) with the payment line under it. Money stays visible on every row.
 #[component]
-fn Money(job: Job) -> Element {
+fn Money(job: Job, #[props(default = true)] pay_line: bool) -> Element {
     let price = format_rupees(job.price_p);
-    let pay = logic::payment_label(&job);
+    let pay = if pay_line {
+        logic::payment_label(&job)
+    } else {
+        None
+    };
     rsx! {
-        div { class: "money",
+        div { class: "amt",
             span { class: "price", "{price}" }
             if let Some((text, paid)) = pay {
                 span { class: if paid { "pay paid" } else { "pay" }, "{text}" }
@@ -1485,17 +1755,72 @@ fn Money(job: Job) -> Element {
     }
 }
 
-/// Per-file lines: name, pages, selected page range.
+/// Price of a "Done today" row, always one line: "\u{20B9}48 due" when a ready order is unpaid,
+/// the price plus a small "Paid" when it is paid, otherwise just the price.
 #[component]
-fn FileLines(job: Job) -> Element {
+fn DonePrice(job: Job, ready: bool) -> Element {
+    let price = format_rupees(job.price_p);
+    let pay = if ready {
+        logic::payment_label(&job)
+    } else {
+        None
+    };
     rsx! {
-        for f in job.files.iter() {
-            div { key: "{f.file_id}", class: "fline",
-                span { class: "fname", "{f.name}" }
-                span { class: "fmeta", "\u{00B7} {logic::pages_label(f.pages)}" }
-                if let Some(r) = logic::range_label(f) {
-                    span { class: "range", "{r}" }
+        div { class: "amt inline",
+            match pay {
+                Some((_, false)) => rsx! { span { class: "price due", "{price} due" } },
+                Some((_, true)) => rsx! {
+                    span { class: "price", "{price}" }
+                    span { class: "pay paid", "Paid" }
+                },
+                None => rsx! { span { class: "price", "{price}" } },
+            }
+        }
+    }
+}
+
+/// "pages 1\u{2013}24 of 42" / "12 pages" for a single file.
+fn file_pages(f: &crate::api::JobFile) -> String {
+    match logic::range_label(f) {
+        Some(r) => format!("{} of {}", r.replace('-', "\u{2013}"), f.pages),
+        None => logic::pages_label(f.pages),
+    }
+}
+
+/// Second line of a row: files summary and print options. The file name truncates first; the
+/// options (copies, colour, sides) always stay visible.
+#[component]
+fn Sub(job: Job) -> Element {
+    let (fname, pages) = match job.files.as_slice() {
+        [] => ("No files".to_string(), String::new()),
+        [f] => (f.name.clone(), file_pages(f)),
+        files => (
+            format!("{} files", files.len()),
+            logic::total_pages_label(&job),
+        ),
+    };
+    let copies = logic::copies_label(job.copies);
+    let sides = if job.duplex { "Both sides" } else { "One side" };
+    rsx! {
+        div { class: "l2",
+            span { class: if job.files.len() == 1 { "fname" } else { "fname fixed" }, title: "{fname}", "{fname}" }
+            span { class: "opts",
+                if !pages.is_empty() {
+                    span { class: "dot", "\u{00B7}" }
+                    "{pages}"
                 }
+                if job.copies != 1 {
+                    span { class: "dot", "\u{00B7}" }
+                    "{copies}"
+                }
+                span { class: "dot", "\u{00B7}" }
+                if job.color {
+                    span { class: "tag colour", "Colour" }
+                } else {
+                    "B&W"
+                }
+                span { class: "dot", "\u{00B7}" }
+                "{sides}"
             }
         }
     }
@@ -1510,6 +1835,21 @@ fn row_class(base: &str, selected: bool, fresh: bool, menu_here: bool) -> String
     )
 }
 
+/// Mismatch messages shown for an order whose page count differs (server flag or found when the
+/// owner tried to print).
+fn mismatch_lines(job: &Job, held: bool) -> Vec<String> {
+    if job.page_mismatch || held {
+        let m = logic::mismatch_messages(job);
+        if m.is_empty() {
+            vec![GENERIC_MISMATCH.to_string()]
+        } else {
+            m
+        }
+    } else {
+        Vec::new()
+    }
+}
+
 /// A waiting order in "To print".
 #[component]
 fn QueueRow(job: Job, ctx: Ctx, selected: bool) -> Element {
@@ -1521,18 +1861,8 @@ fn QueueRow(job: Job, ctx: Ctx, selected: bool) -> Element {
     let token = job.token.clone().unwrap_or_else(|| "-".into());
     let age = logic::relative_age_short(job.submitted_at.as_deref(), &ctx.server_time.read());
     let note = logic::note_of(&job).map(str::to_string);
-    let spec = logic::spec_line(&job);
-    let msgs = if job.page_mismatch || held {
-        let m = logic::mismatch_messages(&job);
-        if m.is_empty() {
-            vec![GENERIC_MISMATCH.to_string()]
-        } else {
-            m
-        }
-    } else {
-        Vec::new()
-    };
-    let class = row_class("row qrow", selected, fresh, menu_here);
+    let mismatch = !mismatch_lines(&job, held).is_empty();
+    let class = row_class("row", selected, fresh, menu_here);
     let j = job.clone();
     rsx! {
         div {
@@ -1542,66 +1872,59 @@ fn QueueRow(job: Job, ctx: Ctx, selected: bool) -> Element {
                 let id = id.clone();
                 move |_| ctx.selected.set(Some(id.clone()))
             },
+            oncontextmenu: {
+                let id = id.clone();
+                move |e| {
+                    e.prevent_default();
+                    open_row_menu(ctx, &id);
+                }
+            },
             div { class: "token", "{token}" }
-            div { class: "rbody",
-                div { class: "who",
+            div { class: "rd",
+                div { class: "l1",
                     span { class: "name", "{job.student_name}" }
                     if let Some(a) = age {
                         span { class: "age", "{a}" }
                     }
+                    if mismatch {
+                        span { class: "tag caution", "Page count differs" }
+                    }
                 }
-                FileLines { job: job.clone() }
-                div { class: "spec", "{spec}" }
+                Sub { job: job.clone() }
                 if let Some(n) = note {
-                    div { class: "note", "Note: {n} " span { class: "yourself", "\u{00B7} print this one yourself" } }
-                }
-                if !msgs.is_empty() {
-                    div { class: "callout warn",
-                        span { class: "cico", dangerous_inner_html: WARN_ICON }
-                        div { class: "ctext",
-                            for m in msgs.iter() { div { "{m}" } }
-                        }
-                        button {
-                            class: "btn warn-btn",
-                            disabled: busy,
-                            onclick: {
-                                let j = j.clone();
-                                move |_| run_action(ctx, j.clone(), Action::Print)
-                            },
-                            "Print anyway"
-                        }
+                    div { class: "l3",
+                        Ico { svg: icons::NOTE }
+                        span { class: "nt", title: "{n}", "{n}" }
                     }
                 }
             }
-            div { class: "rside",
-                Money { job: job.clone() }
-                div { class: "ractions",
-                    button {
-                        class: "btn outline big",
-                        disabled: busy,
-                        onclick: {
-                            let j = j.clone();
-                            move |_| run_action(ctx, j.clone(), Action::Print)
-                        },
-                        if busy { Spinner { dark: true } }
-                        if busy { "Printing\u{2026}" } else { "Print" }
-                    }
-                    RowMenu { job: job.clone(), ctx }
+            Money { job: job.clone() }
+            div { class: "ract",
+                button {
+                    class: "btn",
+                    disabled: busy,
+                    onclick: {
+                        let j = j.clone();
+                        move |_| run_action(ctx, j.clone(), Action::Print)
+                    },
+                    if busy { Spinner { dark: true } }
+                    if busy { "Printing\u{2026}" } else { "Print" }
                 }
             }
+            div { class: "rowmore", RowMenu { job: job.clone(), ctx } }
         }
     }
 }
 
-/// An order the printer has (or is about to have) in "Printing now".
+/// An order the printer has (or is about to have) in "Printing".
 #[component]
 fn PrintingRow(job: Job, ctx: Ctx, selected: bool) -> Element {
     let id = job.job_id.clone();
     let busy = ctx.busy.read().contains(&id);
     let menu_here = ctx.menu.read().as_deref() == Some(id.as_str());
     let token = job.token.clone().unwrap_or_else(|| "-".into());
-    let spec = logic::spec_line(&job);
-    let class = row_class("row prow", selected, false, menu_here);
+    let age = logic::relative_age_short(job.submitted_at.as_deref(), &ctx.server_time.read());
+    let class = row_class("row", selected, false, menu_here);
     let j = job.clone();
     rsx! {
         div {
@@ -1611,19 +1934,27 @@ fn PrintingRow(job: Job, ctx: Ctx, selected: bool) -> Element {
                 let id = id.clone();
                 move |_| ctx.selected.set(Some(id.clone()))
             },
-            div { class: "phead",
-                div { class: "token", "{token}" }
-                div { class: "rbody",
-                    div { class: "who", span { class: "name", "{job.student_name}" } }
-                    FileLines { job: job.clone() }
-                    div { class: "spec", "{spec}" }
+            oncontextmenu: {
+                let id = id.clone();
+                move |e| {
+                    e.prevent_default();
+                    open_row_menu(ctx, &id);
                 }
-                Money { job: job.clone() }
+            },
+            div { class: "token", "{token}" }
+            div { class: "rd",
+                div { class: "l1",
+                    span { class: "name", "{job.student_name}" }
+                    if let Some(a) = age {
+                        span { class: "age", "{a}" }
+                    }
+                }
+                Sub { job: job.clone() }
             }
-            div { class: "bar", "aria-hidden": "true", i {} }
-            div { class: "pactions",
+            Money { job: job.clone() }
+            div { class: "ract",
                 button {
-                    class: "btn dark big grow",
+                    class: "btn",
                     disabled: busy,
                     onclick: {
                         let j = j.clone();
@@ -1632,22 +1963,14 @@ fn PrintingRow(job: Job, ctx: Ctx, selected: bool) -> Element {
                     if busy { Spinner {} }
                     if busy { "Working\u{2026}" } else { "Printed \u{2014} ready" }
                 }
-                button {
-                    class: "btn problem big",
-                    disabled: busy,
-                    onclick: {
-                        let j = j.clone();
-                        move |_| run_action(ctx, j.clone(), Action::Problem)
-                    },
-                    "Problem"
-                }
-                RowMenu { job: job.clone(), ctx }
             }
+            div { class: "rowmore", RowMenu { job: job.clone(), ctx } }
+            div { class: "pline", "aria-hidden": "true", i {} }
         }
     }
 }
 
-/// A print that failed in this session, in the "failed - needs you" section.
+/// A print that failed in this session, in "Needs attention".
 #[component]
 fn FailedRow(entry: Failed, ctx: Ctx, selected: bool) -> Element {
     let job = entry.job.clone();
@@ -1656,7 +1979,7 @@ fn FailedRow(entry: Failed, ctx: Ctx, selected: bool) -> Element {
     let menu_here = ctx.menu.read().as_deref() == Some(id.as_str());
     let token = job.token.clone().unwrap_or_else(|| "-".into());
     let files = logic::file_names(&job);
-    let class = row_class("frow", selected, false, menu_here);
+    let class = row_class("row", selected, false, menu_here);
     rsx! {
         div {
             id: "job-{dom_safe(&id)}",
@@ -1665,28 +1988,27 @@ fn FailedRow(entry: Failed, ctx: Ctx, selected: bool) -> Element {
                 let id = id.clone();
                 move |_| ctx.selected.set(Some(id.clone()))
             },
-            div { class: "token small", "{token}" }
-            div { class: "rbody",
-                div { class: "who",
+            oncontextmenu: {
+                let id = id.clone();
+                move |e| {
+                    e.prevent_default();
+                    open_row_menu(ctx, &id);
+                }
+            },
+            div { class: "token", "{token}" }
+            div { class: "rd",
+                div { class: "l1",
                     span { class: "name", "{job.student_name}" }
-                    span { class: "fmeta", "\u{00B7} {files}" }
+                    span { class: "age", title: "{files}", "{files}" }
                 }
-                div { class: "reason", "{entry.reason}" }
+                div { class: "l3 critical", title: "{entry.reason}",
+                    Ico { svg: icons::ERROR }
+                    span { class: "nt", "{entry.reason}" }
+                }
             }
-            Money { job: job.clone() }
-            div { class: "ractions",
+            div { class: "ract pair",
                 button {
-                    class: "btn dark",
-                    disabled: busy,
-                    onclick: {
-                        let job = job.clone();
-                        move |_| run_action(ctx, job.clone(), Action::Print)
-                    },
-                    if busy { Spinner {} }
-                    if busy { "Printing\u{2026}" } else { "Try again" }
-                }
-                button {
-                    class: "btn dismiss",
+                    class: "btn ghost",
                     onclick: {
                         let id = id.clone();
                         move |_| {
@@ -1696,13 +2018,23 @@ fn FailedRow(entry: Failed, ctx: Ctx, selected: bool) -> Element {
                     },
                     "Dismiss"
                 }
-                RowMenu { job: job.clone(), ctx }
+                button {
+                    class: "btn",
+                    disabled: busy,
+                    onclick: {
+                        let job = job.clone();
+                        move |_| run_action(ctx, job.clone(), Action::Print)
+                    },
+                    if busy { Spinner {} }
+                    if busy { "Printing\u{2026}" } else { "Try again" }
+                }
             }
+            div { class: "rowmore", RowMenu { job: job.clone(), ctx } }
         }
     }
 }
 
-/// A ready (Hand over) or finished (Collected) order in "Recent".
+/// A ready (Hand over) or finished (Collected) order in "Done today": compact, single line.
 #[component]
 fn RecentRow(job: Job, ctx: Ctx, selected: bool) -> Element {
     let id = job.job_id.clone();
@@ -1717,7 +2049,7 @@ fn RecentRow(job: Job, ctx: Ctx, selected: bool) -> Element {
         logic::spec_line(&job)
     );
     let class = row_class(
-        if ready { "row rrow ready" } else { "row rrow" },
+        if ready { "row done ready" } else { "row done" },
         selected,
         false,
         menu_here,
@@ -1731,26 +2063,337 @@ fn RecentRow(job: Job, ctx: Ctx, selected: bool) -> Element {
                 let id = id.clone();
                 move |_| ctx.selected.set(Some(id.clone()))
             },
-            div { class: "token small", "{token}" }
-            div { class: "rname", "{job.student_name}" }
-            div { class: "rfile", "{line}" }
-            Money { job: job.clone() }
-            div { class: "rwhen", "{when}" }
-            div { class: "ract",
+            oncontextmenu: {
+                let id = id.clone();
+                move |e| {
+                    e.prevent_default();
+                    if ready {
+                        open_row_menu(ctx, &id);
+                    }
+                }
+            },
+            div { class: "token", "{token}" }
+            div { class: "dl",
+                span { class: "name", "{job.student_name}" }
                 if ready {
+                    span { class: "tag success", "Ready" }
+                }
+                span { class: "age", "{when}" }
+                span { class: "sum", title: "{line}", "{line}" }
+            }
+            DonePrice { job: job.clone(), ready }
+            if ready {
+                div { class: "ract",
                     button {
-                        class: "btn green",
+                        class: "btn",
                         disabled: busy,
                         onclick: {
                             let j = j.clone();
                             move |_| run_action(ctx, j.clone(), Action::Done)
                         },
-                        if busy { Spinner {} }
+                        if busy { Spinner { dark: true } }
                         if busy { "Working\u{2026}" } else { "Hand over" }
                     }
-                    RowMenu { job: job.clone(), ctx }
+                }
+                div { class: "rowmore", RowMenu { job: job.clone(), ctx, up: true } }
+            } else {
+                span { class: "status", "Collected" }
+            }
+        }
+    }
+}
+
+/// Side pane with nothing selected: the day at a glance.
+#[component]
+fn TodayPane(
+    ctx: Ctx,
+    waiting: usize,
+    printing: usize,
+    ready: usize,
+    auto_on: bool,
+    paused: bool,
+    printer: String,
+    on_poster: EventHandler<()>,
+) -> Element {
+    let summary = *ctx.summary.read();
+    let shown = *ctx.show_today.read();
+    let total = match (summary.as_ref(), shown) {
+        (_, false) => "\u{2022}\u{2022}\u{2022}\u{2022}".to_string(),
+        (Some(s), true) => format_rupees(s.today_earnings_p),
+        (None, true) => "\u{2014}".to_string(),
+    };
+    let orders = summary
+        .map(|s| {
+            if s.today_done_count == 1 {
+                "1 order".to_string()
+            } else {
+                format!("{} orders", s.today_done_count)
+            }
+        })
+        .unwrap_or_default();
+    let auto_text = if auto_on && paused {
+        "Auto print is paused until failed orders are handled."
+    } else if auto_on {
+        "Auto print is on. New orders print by themselves."
+    } else {
+        "Auto print is off. Orders wait until you press Print."
+    };
+    rsx! {
+        div { class: "pane-in",
+            div { class: "p-head",
+                h2 { class: "p-sub", "Today" }
+                div { class: "today-row",
+                    span { class: "today-big", "{total}" }
+                    button {
+                        class: "btn ghost icon",
+                        "aria-label": "Show or hide today's total",
+                        "aria-pressed": "{shown}",
+                        title: if shown { "Hide total" } else { "Show total" },
+                        onclick: move |_| {
+                            let v = *ctx.show_today.peek();
+                            ctx.show_today.set(!v);
+                        },
+                        Ico { svg: if shown { icons::EYE_OFF } else { icons::EYE } }
+                    }
+                }
+                if !orders.is_empty() {
+                    span { class: "p-sub", "{orders}" }
+                }
+            }
+            hr { class: "hrule" }
+            dl { class: "facts",
+                dt { "Waiting" } dd { "{waiting}" }
+                dt { "Printing" } dd { "{printing}" }
+                dt { "Ready to collect" } dd { "{ready}" }
+            }
+            hr { class: "hrule" }
+            div { class: "printerline",
+                Ico { svg: icons::PRINTER }
+                if printer.is_empty() {
+                    "No printer chosen"
                 } else {
-                    span { class: "collected", "Collected" }
+                    "{printer}"
+                }
+            }
+            p { class: if auto_on && paused { "autosent caution" } else { "autosent" }, "{auto_text}" }
+            div {
+                button { class: "btn", onclick: move |_| on_poster.call(()),
+                    Ico { svg: icons::QR }
+                    "Open QR poster"
+                }
+            }
+        }
+    }
+}
+
+/// Today's total, pinned to the bottom of the order details (the total is hidden by default).
+#[component]
+fn TodayFoot(ctx: Ctx) -> Element {
+    let summary = *ctx.summary.read();
+    let shown = *ctx.show_today.read();
+    let text = logic::today_label(summary.as_ref(), shown);
+    rsx! {
+        div { class: "pfoot",
+            span { class: "pf-label", "Today" }
+            span { class: "pf-val", "{text}" }
+            span { class: "spacer" }
+            button {
+                class: "btn ghost icon",
+                "aria-label": "Show or hide today's total",
+                "aria-pressed": "{shown}",
+                title: if shown { "Hide total" } else { "Show total" },
+                onclick: move |_| {
+                    let v = *ctx.show_today.peek();
+                    ctx.show_today.set(!v);
+                },
+                Ico { svg: if shown { icons::EYE_OFF } else { icons::EYE } }
+            }
+        }
+    }
+}
+
+/// Side pane for the selected order: all of its details, the primary action and the rest.
+#[component]
+fn DetailPane(job: Job, kind: PaneKind, reason: Option<String>, ctx: Ctx) -> Element {
+    let id = job.job_id.clone();
+    let busy = ctx.busy.read().contains(&id);
+    let held = ctx.held.read().contains(&id);
+    let token = job.token.clone().unwrap_or_else(|| "-".into());
+    let age = logic::relative_age(job.submitted_at.as_deref(), &ctx.server_time.read());
+    let note = logic::note_of(&job).map(str::to_string);
+    let has_note = note.is_some();
+    let msgs = mismatch_lines(&job, held);
+    let price = format_rupees(job.price_p);
+    let pay = logic::payment_label(&job);
+    let (tag_class, tag_text) = match kind {
+        PaneKind::Failed => ("tag critical", "Needs attention"),
+        PaneKind::ToPrint => ("tag", "Waiting"),
+        PaneKind::Printing => ("tag accent", "Printing"),
+        PaneKind::Ready => ("tag success", "Ready to collect"),
+    };
+    let secondary: Vec<Action> = {
+        let mut v: Vec<Action> = logic::menu_actions(&job.status)
+            .into_iter()
+            .filter(|a| *a != Action::Block)
+            .collect();
+        if kind == PaneKind::Printing {
+            v.insert(0, Action::Problem);
+        }
+        v
+    };
+    let can_block = logic::menu_actions(&job.status).contains(&Action::Block);
+    let j = job.clone();
+    rsx! {
+        div { class: "pane-in",
+            div { class: "p-head",
+                div { class: "p-title",
+                    span { class: "ptok", "{token}" }
+                    span { class: "{tag_class}", "{tag_text}" }
+                }
+                div { class: "p-sub",
+                    b { "{job.student_name}" }
+                    if let Some(a) = age {
+                        " \u{00B7} {a}"
+                    }
+                }
+            }
+            if let Some(r) = reason {
+                InfoBar { tone: "critical", icon: icons::ERROR, title: "Printing failed", msg: r, stack: true }
+            }
+            if let Some(n) = note {
+                InfoBar {
+                    tone: "caution",
+                    icon: icons::NOTE,
+                    title: "Note from the student",
+                    msg: n,
+                    stack: true,
+                }
+            }
+            if has_note && kind == PaneKind::ToPrint {
+                p { class: "pcap", "Print all skips orders with a note." }
+            }
+            if !msgs.is_empty() {
+                InfoBar {
+                    tone: "caution",
+                    icon: icons::WARN,
+                    title: "Page count differs",
+                    msg: msgs.join(" "),
+                    stack: true,
+                    action: "Print anyway",
+                    action_busy: busy,
+                    on_action: {
+                        let j = j.clone();
+                        move |_| run_action(ctx, j.clone(), Action::Print)
+                    },
+                }
+            }
+            div { class: "sect",
+                h3 { "Files" }
+                div { class: "pfiles",
+                    for f in job.files.iter() {
+                        div { key: "{f.file_id}", class: "pfile",
+                            Ico { svg: icons::FILE }
+                            div { class: "fi",
+                                div { class: "fn", title: "{f.name}", "{f.name}" }
+                                div { class: "fm", "{file_pages(f)}" }
+                            }
+                        }
+                    }
+                }
+            }
+            dl { class: "dl2",
+                dt { "Copies" } dd { "{job.copies}" }
+                dt { "Colour" }
+                dd {
+                    if job.color {
+                        span { class: "tag colour", "Colour" }
+                    } else {
+                        "Black & white"
+                    }
+                }
+                dt { "Sides" } dd { if job.duplex { "Both sides" } else { "One side" } }
+            }
+            div { class: "pricebox",
+                span { class: "pv", "{price}" }
+                if let Some((text, paid)) = pay {
+                    span { class: if paid { "pp paid" } else { "pp" }, "{text}" }
+                }
+            }
+            div { class: "pactions",
+                match kind {
+                    PaneKind::Failed | PaneKind::ToPrint => rsx! {
+                        button {
+                            class: "btn primary",
+                            disabled: busy,
+                            onclick: {
+                                let j = j.clone();
+                                move |_| run_action(ctx, j.clone(), Action::Print)
+                            },
+                            if busy { Spinner {} }
+                            if busy { "Printing\u{2026}" } else if kind == PaneKind::Failed { "Try again" } else { "Print" }
+                        }
+                    },
+                    PaneKind::Printing => rsx! {
+                        button {
+                            class: "btn primary",
+                            disabled: busy,
+                            onclick: {
+                                let j = j.clone();
+                                move |_| run_action(ctx, j.clone(), Action::Ready)
+                            },
+                            if busy { Spinner {} }
+                            if busy { "Working\u{2026}" } else { "Printed \u{2014} ready" }
+                        }
+                    },
+                    PaneKind::Ready => rsx! {
+                        button {
+                            class: "btn primary",
+                            disabled: busy,
+                            onclick: {
+                                let j = j.clone();
+                                move |_| run_action(ctx, j.clone(), Action::Done)
+                            },
+                            if busy { Spinner {} }
+                            if busy { "Working\u{2026}" } else { "Hand over" }
+                        }
+                    },
+                }
+                for a in secondary {
+                    button {
+                        key: "{logic::menu_label(a)}",
+                        class: "pa",
+                        onclick: {
+                            let j = j.clone();
+                            move |_| run_action(ctx, j.clone(), a)
+                        },
+                        Ico { svg: action_icon(a) }
+                        "{logic::menu_label(a)}"
+                    }
+                }
+                if kind == PaneKind::Failed {
+                    button {
+                        class: "pa",
+                        onclick: {
+                            let id = id.clone();
+                            move |_| {
+                                let mut f = ctx.failed;
+                                logic::failed_dismiss(&mut f.write(), &id);
+                            }
+                        },
+                        Ico { svg: icons::X }
+                        "Dismiss"
+                    }
+                }
+                if can_block {
+                    button {
+                        class: "pa danger",
+                        onclick: {
+                            let j = j.clone();
+                            move |_| ctx.block.set(Some(j.clone()))
+                        },
+                        Ico { svg: icons::BAN }
+                        "{logic::menu_label(Action::Block)}"
+                    }
                 }
             }
         }

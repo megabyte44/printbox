@@ -107,7 +107,8 @@ jobs:
           curl -fsSL -o sumatra.zip \
             "https://www.sumatrapdfreader.org/dl/rel/${SUMATRA_VERSION}/SumatraPDF-${SUMATRA_VERSION}-64.zip"
           echo "${SUMATRA_ZIP_SHA256}  sumatra.zip" | sha256sum -c -
-          unzip -o sumatra.zip
+          # 7-Zip is on every Windows runner image; unzip is not guaranteed.
+          7z x -y sumatra.zip > /dev/null
           mv "SumatraPDF-${SUMATRA_VERSION}-64.exe" SumatraPDF.exe
           rm sumatra.zip
 

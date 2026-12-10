@@ -558,13 +558,17 @@ pub const STATUS_OPTIONS: [(&str, &str); 3] = [
     ("closed", "Closed"),
 ];
 
-/// Amber banner under the top bar for a paused / closed shop.
-pub fn status_banner(status: &str) -> Option<&'static str> {
+/// InfoBar `(title, message)` for a paused / closed shop (shown at the top of the queue).
+pub fn status_banner(status: &str) -> Option<(&'static str, &'static str)> {
     match status {
-        "paused" => {
-            Some("Paused \u{2014} students can see you are busy and can\u{2019}t send new files.")
-        }
-        "closed" => Some("Closed \u{2014} students can\u{2019}t send files until you open again."),
+        "paused" => Some((
+            "Shop is paused",
+            "Students can see you are busy and can\u{2019}t send new orders.",
+        )),
+        "closed" => Some((
+            "Shop is closed",
+            "Students can\u{2019}t send files until you open again.",
+        )),
         _ => None,
     }
 }
@@ -1010,8 +1014,8 @@ mod tests {
         assert_eq!(status_button("paused", false), ("Paused", "paused"));
         assert_eq!(status_button("closed", false), ("Closed", "closed"));
         assert!(status_banner("open").is_none());
-        assert!(status_banner("paused").unwrap().starts_with("Paused"));
-        assert!(status_banner("closed").unwrap().starts_with("Closed"));
+        assert_eq!(status_banner("paused").unwrap().0, "Shop is paused");
+        assert_eq!(status_banner("closed").unwrap().0, "Shop is closed");
         assert_eq!(STATUS_OPTIONS.map(|o| o.0), ["open", "paused", "closed"]);
     }
 

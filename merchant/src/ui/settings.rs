@@ -1,6 +1,7 @@
-//! Settings: the wizard's forms on one tidy two-column page. Saving shows a toast.
+//! Settings: one column of setting rows in the Windows 11 Settings style. Saving shows a toast.
 
-use super::forms::{api_for, Inline, PriceForm, PrinterForm, ShopNameForm, Switch};
+use super::forms::{api_for, Inline, PriceForm, PrinterForm, SettingRow, ShopNameForm};
+use super::icons::{self, Ico};
 use super::toast::Toasts;
 use super::{log_out, open_link, LogoutDialog, Screen, Session};
 use crate::activation;
@@ -8,13 +9,13 @@ use crate::api::{ApiError, ShopInfo};
 use crate::config::Config;
 use dioxus::prelude::*;
 
+/// A titled group of setting rows (Windows 11 Settings pattern).
 #[component]
-fn Section(title: String, sub: String, children: Element) -> Element {
+fn Group(title: String, children: Element) -> Element {
     rsx! {
-        section { class: "scard",
+        section { class: "sgroup",
             h2 { "{title}" }
-            p { class: "sub", "{sub}" }
-            {children}
+            div { class: "srows", {children} }
         }
     }
 }
@@ -52,18 +53,45 @@ fn load_shop(
 
 #[component]
 pub fn Settings(config: Signal<Config>, screen: Signal<Screen>) -> Element {
-    let shop = use_signal(|| None::<ShopInfo>);
+    #[cfg(feature = "preview")]
+    let pv = try_use_context::<super::preview::Fixture>();
+    let shop = use_signal(|| {
+        #[cfg(feature = "preview")]
+        if let Some(f) = &pv {
+            return Some(f.shop.clone());
+        }
+        None::<ShopInfo>
+    });
     let err = use_signal(|| None::<ApiError>);
-    let mut confirm = use_signal(|| false);
+    let mut confirm = use_signal(|| {
+        #[cfg(feature = "preview")]
+        if let Some(f) = &pv {
+            return f.logout_open;
+        }
+        false
+    });
     let toasts = use_context::<Toasts>();
     let session = use_context::<Session>();
-    use_hook(move || load_shop(config, shop, err, session));
+    use_hook(move || {
+        #[cfg(feature = "preview")]
+        if pv.is_some() {
+            return; // preview fixture: no network
+        }
+        load_shop(config, shop, err, session)
+    });
     let mut shop = shop;
 
+    let sound_on = config.read().sound_on;
     rsx! {
         div { class: "settings-page",
-            header { class: "topbar slim",
-                button { class: "btn ghost", onclick: move |_| screen.set(Screen::Queue), "\u{2190} Back to queue" }
+            header { class: "sethead",
+                button {
+                    class: "btn ghost icon",
+                    title: "Back to the queue",
+                    "aria-label": "Back to the queue",
+                    onclick: move |_| screen.set(Screen::Queue),
+                    Ico { svg: icons::ARROW_LEFT }
+                }
                 h1 { "Settings" }
             }
             div { class: "settings-body",
@@ -71,47 +99,48 @@ pub fn Settings(config: Signal<Config>, screen: Signal<Screen>) -> Element {
                     Some(s) => {
                         let (dashboard, poster) = activation::site_links(&s.dashboard_url, &s.poster_url, &config.read().server_url);
                         rsx! {
-                        div { class: "cols",
-                            div { class: "col",
-                                Section { title: "Shop", sub: "How students see you.",
-                                    ShopNameForm { config, shop: s.clone(), label: "Save name",
-                                        on_saved: move |s| { shop.set(Some(s)); toasts.ok("Shop name saved"); } }
-                                }
-                                Section { title: "Prices", sub: "Per printed page side.",
-                                    PriceForm { config, shop: s.clone(), label: "Save prices",
-                                        on_saved: move |s| { shop.set(Some(s)); toasts.ok("Prices saved"); } }
-                                }
+                            Group { title: "Shop",
+                                ShopNameForm { config, shop: s.clone(), label: "Save name", rows: true,
+                                    on_saved: move |s| { shop.set(Some(s)); toasts.ok("Shop name saved"); } }
                             }
-                            div { class: "col",
-                                Section { title: "Printer", sub: "Where jobs are sent.",
-                                    PrinterForm { config, label: "Save printer",
-                                        on_saved: move |_| toasts.ok("Printer saved") }
-                                }
-                                Section { title: "Sound", sub: "A chime when a new order arrives.",
-                                    Switch {
-                                        on: config.read().sound_on,
-                                        label: "Play a sound for new orders",
-                                        sub: None,
-                                        on_toggle: move |on| {
+                            Group { title: "Prices",
+                                PriceForm { config, shop: s.clone(), label: "Save prices", rows: true,
+                                    on_saved: move |s| { shop.set(Some(s)); toasts.ok("Prices saved"); } }
+                            }
+                            Group { title: "Printing",
+                                PrinterForm { config, label: "Save printer", rows: true,
+                                    on_saved: move |_| toasts.ok("Printer saved") }
+                            }
+                            Group { title: "Sound",
+                                SettingRow { title: "Play a sound for new orders", desc: "A chime when a new order arrives.",
+                                    button {
+                                        class: if sound_on { "tgl on" } else { "tgl" },
+                                        role: "switch",
+                                        "aria-checked": "{sound_on}",
+                                        "aria-label": "Play a sound for new orders",
+                                        onclick: move |_| {
+                                            let on = !sound_on;
                                             let mut cfg = config.peek().clone();
                                             cfg.sound_on = on;
                                             let _ = cfg.save();
                                             config.set(cfg);
                                             toasts.ok(if on { "Order sound on" } else { "Order sound off" });
                                         },
+                                        span { class: "knob" }
                                     }
                                 }
-                                Section { title: "Your shop on the website", sub: "Activation codes, connected computers, poster and more.",
+                            }
+                            Group { title: "Your shop on the website",
+                                SettingRow { title: "Manage your shop", desc: "Activation codes, connected computers, poster and more.",
                                     div { class: "btn-row",
-                                        button { class: "btn", onclick: move |_| open_link(toasts, dashboard.clone()), "Manage your shop on the website" }
+                                        button { class: "btn", onclick: move |_| open_link(toasts, dashboard.clone()), "Open website" }
                                         button { class: "btn", onclick: move |_| open_link(toasts, poster.clone()), "Open poster" }
                                     }
                                 }
                             }
-                        }
-                        Section { title: "Account", sub: "Disconnect this computer from your shop.",
-                            button { class: "btn danger", onclick: move |_| confirm.set(true), "Log out" }
-                        }
+                            div { class: "sfoot",
+                                button { class: "btn ghost danger", onclick: move |_| confirm.set(true), "Log out" }
+                            }
                         }
                     }
                     None => match err() {
@@ -119,7 +148,7 @@ pub fn Settings(config: Signal<Config>, screen: Signal<Screen>) -> Element {
                             Inline { msg: Some(e.to_string()) }
                             div { class: "inline-retry",
                                 button { class: "btn primary", onclick: move |_| load_shop(config, shop, err, session), "Retry" }
-                                button { class: "btn danger", onclick: move |_| confirm.set(true), "Log out" }
+                                button { class: "btn ghost danger", onclick: move |_| confirm.set(true), "Log out" }
                             }
                         },
                         None => rsx! { div { class: "skeleton-block" } },

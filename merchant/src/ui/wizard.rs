@@ -2,6 +2,7 @@
 //! the website; the app only exchanges the code for its API key.
 
 use super::forms::{api_for, Inline, PrinterForm, Spinner};
+use super::icons::{self, Ico};
 use super::{open_link, Session};
 use crate::activation;
 use crate::api::{Api, PatchShop, ShopInfo};
@@ -30,11 +31,6 @@ pub const STEPS: [(&str, &str, &str); 3] = [
     ),
 ];
 
-/// Width of the progress bar fill in percent for 0-based `step`.
-pub fn progress_pct(step: usize) -> f32 {
-    ((step.min(STEPS.len() - 1) + 1) as f32 / STEPS.len() as f32) * 100.0
-}
-
 /// Step to show when the wizard opens: a key already saved means the code step is done.
 pub fn initial_step(api_key: &str) -> usize {
     if api_key.is_empty() {
@@ -46,31 +42,59 @@ pub fn initial_step(api_key: &str) -> usize {
 
 #[component]
 pub fn Wizard(config: Signal<Config>) -> Element {
-    let mut step = use_signal(|| initial_step(&config.read().api_key));
-    let shop = use_signal(|| None::<ShopInfo>);
+    #[cfg(feature = "preview")]
+    let pv = try_use_context::<super::preview::Fixture>();
+    let mut step = use_signal(|| {
+        #[cfg(feature = "preview")]
+        if let Some(f) = &pv {
+            return f.wizard_step;
+        }
+        initial_step(&config.read().api_key)
+    });
+    let shop = use_signal(|| {
+        #[cfg(feature = "preview")]
+        if let Some(f) = &pv {
+            return Some(f.shop.clone());
+        }
+        None::<ShopInfo>
+    });
     let s = step().min(STEPS.len() - 1);
-    let (title, heading, lead) = STEPS[s];
+    let (_, heading, lead) = STEPS[s];
 
     rsx! {
         div { class: "wiz",
-            div { class: "wiz-brand",
-                span { class: "logo", dangerous_inner_html: MARK_SVG }
-                span { "Printbox" }
-            }
-            div { class: "wiz-card",
-                div { class: "progress",
-                    div { class: "plabels",
-                        span { class: "pstep", "Step {s + 1} of {STEPS.len()}" }
-                        span { class: "ptitle", "{title}" }
-                    }
-                    div { class: "pbar", div { class: "pfill", style: "width: {progress_pct(s)}%" } }
+            aside { class: "wiz-side",
+                div { class: "wiz-brand",
+                    span { class: "logo", dangerous_inner_html: MARK_SVG }
+                    span { "Set up Printbox" }
                 }
-                h1 { "{heading}" }
-                p { class: "lead", "{lead}" }
-                match s {
-                    0 => rsx! { StepCode { config, shop, on_done: move |_| step.set(1) } },
-                    1 => rsx! { PrinterForm { config, label: "Next", on_back: None, on_saved: move |_| step.set(2) } },
-                    _ => rsx! { StepReady { config, shop } },
+                ol { class: "steps",
+                    for (i, (name, _, _)) in STEPS.iter().enumerate() {
+                        li {
+                            key: "{i}",
+                            class: if i == s { "step cur" } else if i < s { "step done" } else { "step" },
+                            "aria-current": if i == s { "step" } else { "false" },
+                            span { class: "sn",
+                                if i < s {
+                                    Ico { svg: icons::CHECK }
+                                } else {
+                                    "{i + 1}"
+                                }
+                            }
+                            span { class: "sl", "{name}" }
+                        }
+                    }
+                }
+            }
+            main { class: "wiz-main",
+                div { class: "wiz-content",
+                    h1 { "{heading}" }
+                    p { class: "lead", "{lead}" }
+                    match s {
+                        0 => rsx! { StepCode { config, shop, on_done: move |_| step.set(1) } },
+                        1 => rsx! { PrinterForm { config, label: "Next", on_back: Some(EventHandler::new(move |_| step.set(0))), on_saved: move |_| step.set(2) } },
+                        _ => rsx! { StepReady { config, shop, on_back: move |_| step.set(1) } },
+                    }
                 }
             }
         }
@@ -178,7 +202,7 @@ fn StepCode(
         Inline { msg: err() }
         div { class: "actions-row",
             span { class: "grow" }
-            button { class: "btn primary lg", disabled: busy(), onclick: move |_| activate.call(()),
+            button { class: "btn primary", disabled: busy(), onclick: move |_| activate.call(()),
                 if busy() { Spinner {} }
                 "Activate"
             }
@@ -187,7 +211,11 @@ fn StepCode(
 }
 
 #[component]
-fn StepReady(config: Signal<Config>, shop: Signal<Option<ShopInfo>>) -> Element {
+fn StepReady(
+    config: Signal<Config>,
+    shop: Signal<Option<ShopInfo>>,
+    on_back: EventHandler<()>,
+) -> Element {
     let toasts = use_context::<super::toast::Toasts>();
     let mut session = use_context::<Session>();
     let mut err = use_signal(|| None::<String>);
@@ -267,9 +295,10 @@ fn StepReady(config: Signal<Config>, shop: Signal<Option<ShopInfo>>) -> Element 
         }
         Inline { msg: err() }
         div { class: "actions-row",
-            button { class: "btn lg", onclick: open_poster, "Open poster" }
+            button { class: "btn", onclick: open_poster, "Open poster" }
             span { class: "grow" }
-            button { class: "btn primary lg", disabled: busy(), onclick: start,
+            button { class: "btn", onclick: move |_| on_back.call(()), "Back" }
+            button { class: "btn primary", disabled: busy(), onclick: start,
                 if busy() { Spinner {} }
                 "Start taking orders"
             }
@@ -282,10 +311,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn progress_fills_up() {
-        assert!((progress_pct(0) - 100.0 / 3.0).abs() < 0.01);
-        assert_eq!(progress_pct(2), 100.0);
-        assert_eq!(progress_pct(99), 100.0);
+    fn three_steps() {
         assert_eq!(STEPS.len(), 3);
     }
 

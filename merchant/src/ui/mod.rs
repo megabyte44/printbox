@@ -1,7 +1,10 @@
 //! UI root: routing between setup wizard, queue screen and settings.
 
 mod forms;
+mod icons;
 mod main_screen;
+#[cfg(feature = "preview")]
+pub mod preview;
 mod settings;
 mod toast;
 mod wizard;
@@ -10,11 +13,10 @@ use crate::api::Api;
 use crate::config::Config;
 use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
+use icons::Ico;
 use std::time::Duration;
 
 const CSS: &str = include_str!("style.css");
-/// Inter + Space Grotesk (latin, variable) embedded as data URIs: the app never needs the internet for type.
-const FONTS: &str = include_str!("fonts.css");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -69,10 +71,11 @@ fn Disconnected() -> Element {
     rsx! {
         div { class: "blocked",
             div { class: "blocked-card", role: "alert",
+                span { class: "bico", Ico { svg: icons::ERROR } }
                 h2 { "This computer is no longer connected to your shop" }
                 p { "The server did not accept this computer's key. The shop may have been deleted or the key reset. Set up again to reconnect or start a new shop." }
                 button {
-                    class: "btn primary lg",
+                    class: "btn primary",
                     disabled: busy(),
                     onclick: move |_| {
                         busy.set(true);
@@ -115,7 +118,6 @@ pub fn app() -> Element {
 
     let setup_done = config.read().setup_done && !config.read().api_key.is_empty();
     rsx! {
-        style { "{FONTS}" }
         style { "{CSS}" }
         div { class: "app",
             if revoked() {

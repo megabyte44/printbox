@@ -161,15 +161,33 @@ if [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse 'upstream/master^{tree}
 fi
 
 # --- f. merchant version ------------------------------------------------------------------------
-if ! git diff --quiet upstream/master HEAD -- merchant; then
-  merchant_changed=1
-  if [ -n "$(git ls-remote --tags upstream "refs/tags/app-v${version}")" ]; then
-    die "merchant/ changed but version $version is already released (tag app-v$version exists on upstream); bump merchant/Cargo.toml version."
-  fi
-  say "merchant/ changed: release.yml will publish app-v$version after the push."
-  title="Printbox $version"
+# release.yml publishes whenever master's merchant version has no app-v<ver> tag on upstream.
+if [ -n "$(git ls-remote --tags upstream "refs/tags/app-v${version}")" ]; then
+  released=1
 else
+  released=0
+fi
+if git diff --quiet upstream/master HEAD -- merchant; then
   merchant_changed=0
+else
+  merchant_changed=1
+  [ "$released" -eq 0 ] \
+    || die "merchant/ changed but version $version is already released (tag app-v$version exists on upstream); bump merchant/Cargo.toml version."
+fi
+release_pending=0 trigger_hint=0
+if [ "$released" -eq 0 ]; then
+  release_pending=1
+  title="Printbox $version"
+  if [ "$merchant_changed" -eq 1 ]; then
+    say "merchant/ changed: release.yml will publish app-v$version after the push."
+  else
+    say "app-v$version is not released yet: release.yml will publish it"
+    if git diff --quiet upstream/master HEAD -- .github/workflows/release.yml; then
+      trigger_hint=1
+      say "the push will not trigger release.yml (paths filter); after publishing run: gh workflow run release.yml -R $PUBLIC_REPO --ref master"
+    fi
+  fi
+else
   say "merchant/ unchanged: web/docs-only publish; no app release."
   title="Printbox web update $(date -u +%F)"
 fi
@@ -226,8 +244,10 @@ fi
 record_tag "$version" "$new"
 echo
 echo "Public commit: https://github.com/$PUBLIC_REPO/commit/$new"
-if [ "$merchant_changed" -eq 1 ]; then
+if [ "$release_pending" -eq 1 ] && [ "$trigger_hint" -eq 1 ]; then
+  echo "app-v$version is not released yet and this push does not trigger release.yml. Run: gh workflow run release.yml -R $PUBLIC_REPO --ref master"
+elif [ "$release_pending" -eq 1 ]; then
   echo "release.yml will build and publish app-v$version (watch https://github.com/$PUBLIC_REPO/actions)."
 else
-  echo "No app release (merchant/ unchanged). Vercel will deploy the website."
+  echo "No app release (merchant/ unchanged, app-v$version already released). Vercel will deploy the website."
 fi

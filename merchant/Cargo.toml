@@ -4,6 +4,14 @@ version = "1.0.1"
 edition = "2021"
 description = "Printbox - shop owner's desktop queue app"
 
+[features]
+# Dev-only: render every screen to static HTML for screenshots (see `just ui-shots`). Never in releases.
+preview = ["dioxus/ssr"]
+
+[[example]]
+name = "ui_preview"
+required-features = ["preview"]
+
 [dependencies]
 dioxus = { version = "0.7", features = ["desktop"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }

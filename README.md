@@ -127,7 +127,7 @@ This is **not** an OSI-approved "open source" license.
 ## Third-party software
 
 - The Windows installer bundles [SumatraPDF](https://github.com/sumatrapdfreader/sumatrapdf) (GPLv3) and Microsoft's WebView2 bootstrapper, each under its own license.
-- Fonts: Inter (website and app) and Space Grotesk (app only), both under the SIL Open Font License 1.1.
+- Fonts: the website uses Inter (SIL Open Font License 1.1). The Windows app bundles no fonts; it uses the Windows system fonts.
 
 ## Disclaimer
 

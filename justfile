@@ -17,6 +17,12 @@ check:
     cd merchant && PQ_SERVER_URL=https://ci.invalid cargo clippy --locked --all-targets -- -D warnings
     cd merchant && PQ_SERVER_URL=https://ci.invalid cargo test --locked
 
+# Render every app screen with fixture data and screenshot it headless (no app, no window) into temp/ui-shots/png/
+ui-shots *ARGS:
+    rm -rf temp/ui-shots
+    cd merchant && PRINTBOX_NO_LOG=1 cargo run --locked --example ui_preview --features preview -- ../temp/ui-shots
+    node merchant/tools/ui-shots.mjs temp/ui-shots {{ARGS}}
+
 # Build the side-by-side "Printbox Dev" Windows installer on GitHub Actions and download it
 build-all:
     #!/usr/bin/env bash
