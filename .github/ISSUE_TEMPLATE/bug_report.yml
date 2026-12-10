@@ -1,0 +1,31 @@
+name: Bug report
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where did it happen?
+      options:
+        - Student site (phone browser)
+        - Shop dashboard (website)
+        - Windows shop app
+        - Installer
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App version, browser or Windows version
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots or logs
+      description: Do not include activation codes, API keys or other secrets.

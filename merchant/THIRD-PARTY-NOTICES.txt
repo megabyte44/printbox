@@ -1,0 +1,38 @@
+Printbox - third-party notices
+==============================
+
+Printbox itself is licensed under the PolyForm Noncommercial License 1.0.0.
+See the LICENSE file at https://github.com/megabyte44/printbox
+
+This installer bundles or downloads the following third-party components.
+
+SumatraPDF 3.5.2
+  License:   GNU General Public License v3 (GPLv3)
+  Copyright: Krzysztof Kowalczyk and contributors
+  Source:    https://github.com/sumatrapdfreader/sumatrapdf
+  Printbox bundles the unmodified SumatraPDF.exe release build and runs it as a
+  separate program (command line) to print PDFs. You may replace SumatraPDF.exe
+  in the install folder with any other build. The full GPLv3 text is at
+  https://www.gnu.org/licenses/gpl-3.0.html and the complete corresponding
+  source code is available at the URL above.
+
+Microsoft Edge WebView2 Runtime bootstrapper
+  License:   Microsoft Software License Terms for the WebView2 Runtime
+  Copyright: Microsoft Corporation
+  Downloaded by the installer only if WebView2 is not already present on the PC.
+  https://developer.microsoft.com/microsoft-edge/webview2/
+
+Inter (embedded font)
+  License:   SIL Open Font License 1.1
+  Copyright: The Inter Project Authors (https://github.com/rsms/inter)
+  https://openfontlicense.org
+
+Space Grotesk (embedded font)
+  License:   SIL Open Font License 1.1
+  Copyright: The Space Grotesk Project Authors (https://github.com/floriankarsten/space-grotesk)
+  https://openfontlicense.org
+
+Rust crates
+  The application is built from open source Rust crates (Dioxus, Tokio,
+  reqwest, and others) under MIT, Apache-2.0 and similar permissive licenses.
+  The full list is in Cargo.lock at https://github.com/megabyte44/printbox

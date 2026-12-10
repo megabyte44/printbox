@@ -1,0 +1,21 @@
+[application]
+
+[bundle]
+identifier = "com.printbox.app"
+publisher = "Printbox"
+copyright = "Copyright (c) Printbox"
+category = "Productivity"
+short_description = "Printbox - shop owner's print queue"
+long_description = "Receive student print orders from your Printbox shop and print them with one click."
+icon = ["assets/icon.png", "assets/icon.ico"]
+# SumatraPDF.exe is downloaded next to this file by the release workflow; both files are installed with the app (SumatraPDF is GPLv3, notices ship alongside).
+resources = ["SumatraPDF.exe", "THIRD-PARTY-NOTICES.txt"]
+
+
+[bundle.windows]
+# Windows 10/11 already ship WebView2; only fetch Microsoft's small bootstrapper if a PC lacks it
+# (the default embeds the ~170 MB offline installer).
+webview_install_mode = { DownloadBootstrapper = { silent = true } }
+
+[bundle.windows.nsis]
+install_mode = "CurrentUser"

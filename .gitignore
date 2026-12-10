@@ -1,0 +1,36 @@
+*:Zone.Identifier
+
+# Agent files
+CLAUDE.md
+**/CLAUDE.md
+.claude/
+AGENTS.md
+**/AGENTS.md
+
+# Env files
+.env
+.env.*
+!.env.example
+
+# Keys and certificates
+*.pem
+*.pfx
+*.p12
+*.key
+client_secret*.json
+
+# Scratch
+temp/
+tmp/
+
+# Build output
+target/
+node_modules/
+*.tsbuildinfo
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Stray archives at root
+/*.zip
